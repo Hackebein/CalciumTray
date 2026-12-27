@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Runtime.InteropServices;
 using Windows.Win32.Foundation;
 using Windows.Win32.UI.HiDpi;
 using Windows.Win32.UI.Shell;
@@ -17,6 +18,7 @@ public sealed unsafe class Frontend : IDisposable
     const uint TrayMessage = WM_APP + 1, CalibrationDone = WM_APP + 2;
     const uint KeyboardSelect = NIN_SELECT | NINF_KEY;
     const int RetryIcon = 1, RefreshStatus = 2;
+    const uint RetryDelayMs = 2000;
     // Speed commands use their percentage directly. Zero means the menu was dismissed.
     const int Calibrate = 201, Quit = 202, Disable = 203, FirstTracker = 204;
     static readonly int[] Presets = [1, 25, 50, 75, 100, 125, 150, 175, 200];
@@ -26,6 +28,9 @@ public sealed unsafe class Frontend : IDisposable
     readonly ManualResetEventSlim _ready = new(false);
     NOTIFYICONDATAW _icon;
     HWND Window => _icon.hWnd;
+    NOTIFYICONIDENTIFIER IconId => new() { cbSize = (uint)sizeof(NOTIFYICONIDENTIFIER), hWnd = Window, uID = _icon.uID };
+    int _iconFailures;
+    NOTIFY_ICON_MESSAGE _lastFailedStep;
     HMENU _menu, _trackers;
     string[] _serials;
     string _status;
@@ -44,6 +49,9 @@ public sealed unsafe class Frontend : IDisposable
         {
             // A hidden top-level window receives Explorer's TaskbarCreated broadcast.
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT.DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+            // The SDK embeds ApplicationIcon as resource 32512 (IDI_APPLICATION).
+            var icon = LoadIcon(GetModuleHandle("driver_01calcium.dll"), IDI_APPLICATION);
+            if (icon.IsNull) Utilities.Log($"Tray icon LoadIcon failed (Win32 error {Marshal.GetLastPInvokeError()}).");
             _icon = new()
             {
                 cbSize = (uint)sizeof(NOTIFYICONDATAW),
@@ -51,16 +59,17 @@ public sealed unsafe class Frontend : IDisposable
                 uID = 1,
                 uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
                 uCallbackMessage = TrayMessage,
-                // The SDK embeds ApplicationIcon as resource 32512 (IDI_APPLICATION).
-                hIcon = LoadIcon(GetModuleHandle("driver_01calcium.dll"), IDI_APPLICATION),
+                hIcon = icon,
                 szTip = ProductName,
                 Anonymous = { uVersion = NOTIFYICON_VERSION_4 }
             };
-            if (Window.IsNull || !SetWindowSubclass(Window, callback, 1, 0))
-                throw new InvalidOperationException("Could not create the tray message window.");
+            if (Window.IsNull)
+                throw new InvalidOperationException($"Could not create the tray message window (Win32 error {Marshal.GetLastPInvokeError()}).");
+            if (!SetWindowSubclass(Window, callback, 1, 0))
+                throw new InvalidOperationException("SetWindowSubclass failed for the tray message window.");
 
             State.Current.OnCalibrationComplete += NotifyCompletion;
-            RegisterIcon();
+            RegisterIcon("startup");
             _ready.Set();
             while (IsWindow(Window) && GetMessage(out var msg, default, 0, 0) > 0) DispatchMessage(msg);
         }
@@ -79,16 +88,34 @@ public sealed unsafe class Frontend : IDisposable
         }
     }
 
-    void RegisterIcon()
+    void RegisterIcon(string trigger)
     {
-        if (Shell_NotifyIcon(NIM_MODIFY, _icon) ||
-            (Shell_NotifyIcon(NIM_ADD, _icon) && Shell_NotifyIcon(NIM_SETVERSION, _icon)))
-            KillTimer(Window, RetryIcon);
-        else
+        // A failed MODIFY is expected when the icon hasn't been added yet.
+        bool modified = Shell_NotifyIcon(NIM_MODIFY, _icon);
+        bool added = !modified && Shell_NotifyIcon(NIM_ADD, _icon);
+        if (modified || (added && Shell_NotifyIcon(NIM_SETVERSION, _icon)))
         {
-            Shell_NotifyIcon(NIM_DELETE, _icon);
-            SetTimer(Window, RetryIcon, 2000);
+            KillTimer(Window, RetryIcon);
+            var lookup = Shell_NotifyIconGetRect(IconId, out _);
+            Utilities.Log($"Tray icon registered ({trigger}, {(modified ? "NIM_MODIFY" : "NIM_ADD + NIM_SETVERSION")}, " +
+                $"prior failures={_iconFailures}, Shell_NotifyIconGetRect={lookup}).");
+            _iconFailures = 0;
+            return;
         }
+
+        // Shell_NotifyIcon reports only a BOOL. GetLastError can belong to an unrelated call.
+        var failedStep = added ? NIM_SETVERSION : NIM_ADD;
+        Shell_NotifyIcon(NIM_DELETE, _icon);
+        bool scheduled = SetTimer(Window, RetryIcon, RetryDelayMs) != 0;
+        int timerError = scheduled ? 0 : Marshal.GetLastPInvokeError();
+        _iconFailures++;
+        if (_iconFailures == 1 || failedStep != _lastFailedStep || _iconFailures % 30 == 0 || !scheduled)
+        {
+            string retry = scheduled ? $"retry in {RetryDelayMs} ms" : $"SetTimer failed (Win32 error {timerError})";
+            Utilities.Log($"Tray icon registration failed ({trigger}, attempt {_iconFailures}): Shell_NotifyIcon({failedStep}) returned FALSE, " +
+                $"shell window present={!GetShellWindow().IsNull}, icon loaded={!_icon.hIcon.IsNull}, {retry}.");
+        }
+        _lastFailedStep = failedStep;
     }
 
     void NotifyCompletion() => PostMessage(Window, CalibrationDone, 0, 0);
@@ -97,7 +124,7 @@ public sealed unsafe class Frontend : IDisposable
     {
         try
         {
-            if (message == TaskbarCreated && message != 0) RegisterIcon();
+            if (message == TaskbarCreated && message != 0) RegisterIcon("TaskbarCreated");
             switch (message)
             {
                 case TrayMessage when _menu.IsNull && (uint)lParam.Value >> 16 == _icon.uID:
@@ -108,7 +135,7 @@ public sealed unsafe class Frontend : IDisposable
                 case WM_INITMENUPOPUP when wParam.Value == (nuint)_trackers.Value:
                     UpdateTrackers();
                     break;
-                case WM_TIMER when wParam.Value == RetryIcon: RegisterIcon(); break;
+                case WM_TIMER when wParam.Value == RetryIcon: RegisterIcon("retry"); break;
                 case WM_TIMER when wParam.Value == RefreshStatus: UpdateStatus(); break;
                 case CalibrationDone:
                     MessageBeep(MB_ICONINFORMATION);
@@ -160,9 +187,8 @@ public sealed unsafe class Frontend : IDisposable
     void ShowMenu()
     {
         var state = State.Current;
-        var id = new NOTIFYICONIDENTIFIER { cbSize = (uint)sizeof(NOTIFYICONIDENTIFIER), hWnd = Window, uID = _icon.uID };
         Point anchor;
-        if (Shell_NotifyIconGetRect(id, out var rect).Succeeded) anchor = new(rect.right - 1, rect.top);
+        if (Shell_NotifyIconGetRect(IconId, out var rect).Succeeded) anchor = new(rect.right - 1, rect.top);
         else if (!GetCursorPos(out anchor)) return;
 
         _menu = CreatePopupMenu();

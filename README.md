@@ -42,7 +42,9 @@ Left-click or right-click the icon to open the same menu. The screenshot shows t
 
 - **SteamVR not found** — Drag your SteamVR folder onto the script.
 - **Waiting for tracker** — Check that the selected tracker is on and visible to the base stations. Controllers and hands are excluded from the list.
-- **Missing tray icon** — Check that SteamVR has enabled the `01calcium` add-on. The driver log and `settings.ini` are in `%LOCALAPPDATA%\Calcium`.
+- **Missing tray icon** — Check Windows’ hidden icons and make sure SteamVR has enabled the `01calcium` add-on. Copy the lines containing `Tray` from `%LOCALAPPDATA%\Calcium\driver_log.txt` before restarting SteamVR. A fresh install creates `settings.ini` when you first select a tracker or save a speed preset.
+
+In builds after v2-tray.4, look for `Tray icon registration failed`. `NIM_ADD` means Windows rejected the icon. `NIM_SETVERSION` means Windows rejected its notification version. CalciumTray retries every two seconds unless the log reports a timer failure. A later `Tray icon registered` line shows how many attempts failed before it recovered.
 
 To remove CalciumTray, quit SteamVR and double-click `Uninstall.cmd` in the extracted folder. Your settings and calibration stay on disk.
 

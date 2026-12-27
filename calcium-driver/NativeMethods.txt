@@ -11,6 +11,7 @@ EndMenu
 GetCursorPos
 GetMessage
 GetModuleHandle
+GetShellWindow
 IsWindow
 KillTimer
 LoadIcon
